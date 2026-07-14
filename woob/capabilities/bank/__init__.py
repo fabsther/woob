@@ -75,8 +75,18 @@ from .transfer import (
     TransferStep,
     TransferTimeout,
 )
-from .wealth import CapBankWealth, Investment, Per
-
+from .wealth import (
+    CapBankTrading,
+    CapBankWealth,
+    Investment,
+    MarketOrder,
+    MarketOrderDirection,
+    MarketOrderPayment,
+    MarketOrderPreview,
+    MarketOrderRequest,
+    MarketOrderType,
+    Per,
+)
 
 __all__ = [
     "EmitterNumberType",
@@ -128,6 +138,13 @@ __all__ = [
     "Investment",
     "Per",
     "CapBankWealth",
+    "MarketOrder",
+    "MarketOrderType",
+    "MarketOrderDirection",
+    "MarketOrderPayment",
+    "MarketOrderRequest",
+    "MarketOrderPreview",
+    "CapBankTrading",
     "AccountSchemeName",
     "TransactionCounterparty",
     "PartyIdentity",

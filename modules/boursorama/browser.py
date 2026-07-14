@@ -18,12 +18,16 @@
 
 # flake8: compatible
 
+import base64
+import json
 import re
 import time
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
 import requests
+from dateutil.parser import isoparse
 from dateutil.relativedelta import relativedelta
 from requests.exceptions import ReadTimeout
 
@@ -55,6 +59,14 @@ from woob.capabilities.bank import (
     TransferInvalidRecipient,
     TransferStep,
     TransferTimeout,
+)
+from woob.capabilities.bank.wealth import (
+    MarketOrder,
+    MarketOrderDirection,
+    MarketOrderPayment,
+    MarketOrderPreview,
+    MarketOrderRequest,
+    MarketOrderType,
 )
 from woob.capabilities.base import NotAvailable, NotLoaded, empty, find_object, strict_find_object
 from woob.capabilities.contact import Advisor
@@ -135,12 +147,14 @@ from .pages import (
 )
 from .transfer_pages import TransferInfoPage, TransferListPage
 
-
 __all__ = ["BoursoramaBrowser"]
 
 
 class BoursoramaBrowser(RetryLoginBrowser, TwoFactorBrowser):
     BASEURL = "https://clients.boursobank.com"
+    TRADING_API_BASEURL = "https://api.boursobank.com/services/api/v1.7/fr-FR"
+    TRADING_BOARD_URL = "https://tradingboard.boursobank.com"
+    TRADING_FEATURE_ID = "_._.web_fr_trading_02"
     TIMEOUT = 60.0
     HAS_CREDENTIALS_ONLY = True
     TWOFA_DURATION = 60 * 24 * 90
@@ -350,6 +364,8 @@ class BoursoramaBrowser(RetryLoginBrowser, TwoFactorBrowser):
         self.card_calendar_loaded = False
         self.recipient_form = None
         self.transfer_form = None
+        self._trading_api_bearer = None
+        self._trading_user_hash = None
         self.clear_twofa_params()
         kwargs["username"] = self.config["login"].get()
         kwargs["password"] = self.config["password"].get()
@@ -637,6 +653,8 @@ class BoursoramaBrowser(RetryLoginBrowser, TwoFactorBrowser):
 
     @retry(FormNotFound, tries=3, delay=3)
     def start_login(self):
+        self._trading_api_bearer = None
+        self._trading_user_hash = None
         self.session.cookies.set("brsDomainMigration", "migrated")
         self.login.go()
 
@@ -1011,6 +1029,333 @@ class BoursoramaBrowser(RetryLoginBrowser, TwoFactorBrowser):
             return []
         self.location(market_order_link)
         return self.page.iter_market_orders()
+
+    @staticmethod
+    def _trading_account_key(account):
+        url = urlsplit(account.url)
+        parts = [part for part in url.path.split("/") if part]
+        if len(parts) < 3:
+            raise ValueError("The market account does not expose a Trading Board account key")
+        return parts[2]
+
+    @staticmethod
+    def _jwt_user_hash(token):
+        try:
+            encoded = token.split(".", 2)[1]
+            encoded += "=" * (-len(encoded) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(encoded).decode("utf-8"))
+        except (IndexError, ValueError, TypeError, json.JSONDecodeError):
+            return None
+        return payload.get("userHash")
+
+    def _ensure_trading_api_session(self, account):
+        if self._trading_api_bearer and self._trading_user_hash:
+            return
+
+        self.location(account.url)
+        config = self.page.get_json_config()
+        bearer = config.get("DEFAULT_API_BEARER")
+        user_hash = config.get("USER_HASH")
+
+        # The current Trading Board stores the customer JWT in a brsxds_* cookie.
+        # Keep the HTML configuration as the primary source for compatibility
+        # with the classic BoursoBank pages, and use the cookie as a fallback.
+        if not bearer or not user_hash:
+            customer_cookie = next(
+                (cookie.value for cookie in self.session.cookies if cookie.name.startswith("brsxds_")),
+                None,
+            )
+            if customer_cookie:
+                bearer = bearer or customer_cookie
+                user_hash = user_hash or self._jwt_user_hash(customer_cookie)
+
+        if bearer and bearer.startswith("Bearer "):
+            bearer = bearer.removeprefix("Bearer ")
+        if not bearer or not user_hash:
+            raise BrowserUnavailable("Unable to initialize the authenticated Trading Board session")
+
+        self._trading_api_bearer = bearer
+        self._trading_user_hash = user_hash
+
+    def _trading_api_request(self, account, method, path, *, params=None, payload=None):
+        self._ensure_trading_api_session(account)
+        endpoint = path.format(user_hash=self._trading_user_hash).lstrip("/")
+        url = f"{self.TRADING_API_BASEURL}/{endpoint}"
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._trading_api_bearer}",
+            "X-Referer-Feature-Id": self.TRADING_FEATURE_ID,
+            "Origin": self.TRADING_BOARD_URL,
+            "Referer": f"{self.TRADING_BOARD_URL}/",
+        }
+        params = dict(params or {})
+        if method.upper() == "GET":
+            params.setdefault("_host", "tradingboard.boursobank.com")
+
+        response = self.open(
+            url,
+            method=method,
+            params=params or None,
+            json=payload,
+            headers=headers,
+        )
+        return response.json()
+
+    @retry_on_logout()
+    @need_login
+    def get_trading_summary(self, account):
+        account_key = self._trading_account_key(account)
+        response = self._trading_api_request(
+            account,
+            "GET",
+            "/_user_/_{user_hash}_/trading/accounts/summary/{account_key}".format(
+                user_hash="{user_hash}", account_key=account_key
+            ),
+            params={
+                "resourceId": account_key,
+                "position": "INSTANT",
+                "responseFormat": True,
+                "offset": 0,
+                "limit": 100,
+                "liquidationOffset": 0,
+                "liquidationLimit": 100,
+            },
+        )
+        blocks = response if isinstance(response, list) else response.get("data", [])
+        result = {"positions": [], "liquidations": [], "account": {}, "raw": response}
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            block_id = block.get("id")
+            if block_id == "positions":
+                result["positions"] = block.get("positions", [])
+                result["position_count"] = block.get("count", block.get("total", len(result["positions"])))
+            elif block_id == "liquidations":
+                result["liquidations"] = block.get("liquidations", [])
+                result["liquidation_count"] = block.get("count", block.get("total", len(result["liquidations"])))
+            elif block_id == "account":
+                result["account"] = block.get("account", {})
+        return result
+
+    @staticmethod
+    def _market_order_decimal(value):
+        if isinstance(value, dict):
+            value = value.get("value")
+        if value in (None, ""):
+            return NotAvailable
+        try:
+            return Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            return NotAvailable
+
+    @staticmethod
+    def _market_order_date(value):
+        if not value:
+            return NotAvailable
+        if isinstance(value, (date, datetime)):
+            return value.date() if isinstance(value, datetime) else value
+        try:
+            return isoparse(str(value).replace(" ", "T")).date()
+        except (TypeError, ValueError):
+            return NotAvailable
+
+    @classmethod
+    def _market_order_from_api(cls, raw):
+        instrument = raw.get("instrument") or {}
+        order_type_code = raw.get("type") or raw.get("orderType")
+        order_type = {
+            "ATP": MarketOrderType.MARKET,
+            "AM": MarketOrderType.MARKET,
+            "LIM": MarketOrderType.LIMIT,
+            "STP": MarketOrderType.TRIGGER,
+            "SLM": MarketOrderType.TRIGGER,
+            "TSO": MarketOrderType.TRIGGER,
+        }.get(order_type_code, MarketOrderType.UNKNOWN)
+        direction = {
+            "B": MarketOrderDirection.BUY,
+            "S": MarketOrderDirection.SALE,
+        }.get(raw.get("side") or raw.get("orderSide"), MarketOrderDirection.UNKNOWN)
+        payment = {
+            "CPT": MarketOrderPayment.CASH,
+            "RD": MarketOrderPayment.DEFERRED,
+        }.get(raw.get("riskMode") or raw.get("orderRiskMode"), MarketOrderPayment.UNKNOWN)
+
+        order = MarketOrder(str(raw.get("reference") or raw.get("orderId") or ""))
+        order.label = raw.get("name") or instrument.get("label") or NotAvailable
+        order.code = instrument.get("isin") or raw.get("isin") or NotAvailable
+        order.stock_symbol = raw.get("symbol") or instrument.get("symbol") or NotAvailable
+        order.stock_market = instrument.get("exchangeLabel") or raw.get("exchangeLabel") or NotAvailable
+        order.currency = instrument.get("currency") or raw.get("currency") or NotAvailable
+        order.quantity = cls._market_order_decimal(raw.get("quantity") or raw.get("orderQuantity"))
+        order.amount = cls._market_order_decimal(raw.get("amount"))
+        order.unitprice = cls._market_order_decimal(raw.get("executionPrice"))
+        order.unitvalue = cls._market_order_decimal(instrument.get("last") or raw.get("last"))
+        order.ordervalue = cls._market_order_decimal(raw.get("limit") or raw.get("stop"))
+        order.order_type = order_type
+        order.direction = direction
+        order.payment_method = payment
+        order.date = cls._market_order_date(raw.get("date") or raw.get("orderDate") or raw.get("createdAt"))
+        order.validity_date = cls._market_order_date(raw.get("validityDate") or raw.get("orderExpirationDate"))
+        order.execution_date = cls._market_order_date(raw.get("executionDate"))
+        order.state = raw.get("statusLabel") or raw.get("orderStateLabel") or raw.get("status") or NotAvailable
+        order._raw = raw
+        return order
+
+    @retry_on_logout()
+    @need_login
+    def iter_trading_market_orders(self, account, status="ALL", from_date=None, to_date=None):
+        account_key = self._trading_account_key(account)
+        to_date = to_date or date.today()
+        from_date = from_date or (to_date - timedelta(days=365))
+        params = {
+            "resourceId": account_key,
+            "from": from_date.isoformat(),
+            "to": to_date.isoformat(),
+            "offset": 0,
+            "limit": 100,
+        }
+        if status != "ALL":
+            params["status"] = status
+        response = self._trading_api_request(
+            account,
+            "GET",
+            "/_user_/_{user_hash}_/trading/orderdetail/orders/{account_key}".format(
+                user_hash="{user_hash}", account_key=account_key
+            ),
+            params=params,
+        )
+        for raw in response.get("orders", []):
+            yield self._market_order_from_api(raw)
+
+    @retry_on_logout()
+    @need_login
+    def get_trading_market_order(self, account, order_id):
+        account_key = self._trading_account_key(account)
+        response = self._trading_api_request(
+            account,
+            "GET",
+            "/_user_/_{user_hash}_/trading/orderdetail/orderdetail/{order_id}".format(
+                user_hash="{user_hash}", order_id=order_id
+            ),
+            params={"resourceId": order_id, "accountKey": account_key},
+        )
+        return self._market_order_from_api(response.get("order", response))
+
+    @retry_on_logout()
+    @need_login
+    def prepare_market_order(self, account, order):
+        if not isinstance(order, MarketOrderRequest):
+            raise TypeError("order must be a MarketOrderRequest")
+        if empty(order.stock_symbol) or empty(order.direction) or empty(order.quantity) or empty(order.order_type):
+            raise ValueError("symbol, direction, quantity and order type are required")
+        if order.quantity <= 0:
+            raise ValueError("order quantity must be strictly positive")
+
+        account_key = self._trading_account_key(account)
+        side = {
+            MarketOrderDirection.BUY: "B",
+            MarketOrderDirection.SALE: "S",
+        }.get(order.direction)
+        risk_mode = {
+            MarketOrderPayment.CASH: "CPT",
+            MarketOrderPayment.DEFERRED: "RD",
+        }.get(order.payment_method)
+        if not side or not risk_mode:
+            raise ValueError("unsupported order direction or payment method")
+
+        process = self._trading_api_request(
+            account,
+            "GET",
+            "/_user_/_{user_hash}_/trading/order/prepare",
+            params={
+                "symbol": order.stock_symbol,
+                "selectedAccount": account_key,
+                "searchExtendedHours": False,
+            },
+        )
+        resource_id = process.get("resourceId")
+        prepare_data = process.get("prepareOrderData") or {}
+        allowed_sides = prepare_data.get("sideList") or []
+        allowed_risk_modes = prepare_data.get("listRiskMd") or []
+        allowed_types = (prepare_data.get("listOrdType") or {}).get(side.lower(), [])
+        if side not in allowed_sides:
+            raise ValueError("the broker does not allow this direction for the instrument")
+        if risk_mode not in allowed_risk_modes:
+            raise ValueError("the broker does not allow this settlement mode for the instrument")
+        if order.order_type not in allowed_types:
+            raise ValueError(f"unsupported order type; broker allows: {', '.join(allowed_types)}")
+        if not resource_id:
+            raise BrowserUnavailable("Trading Board did not return an order preparation reference")
+
+        prefill = process.get("prefillOrderData") or {}
+        validity = order.validity_date.isoformat() if not empty(order.validity_date) else prefill.get("orderValidity")
+        body = {
+            "resourceId": resource_id,
+            "orderType": order.order_type,
+            "orderSide": side,
+            "orderQuantity": str(order.quantity),
+            "orderExpirationDate": validity,
+            "orderRiskMode": risk_mode,
+        }
+        if order.order_type in ("LIM", "SLM", "OCO") and not empty(order.ordervalue):
+            body["orderPriceLimit"] = str(order.ordervalue)
+        if order.order_type in ("SLM", "STP", "OCO") and not empty(order.stop_value):
+            body["stopPx"] = str(order.stop_value)
+        if order.order_type == "TSO" and not empty(order.trailing_percent):
+            body["trailPct"] = str(order.trailing_percent)
+
+        check = self._trading_api_request(
+            account,
+            "POST",
+            "/_user_/_{user_hash}_/trading/ordersimple/check",
+            payload=body,
+        )
+        preview = MarketOrderPreview(str(resource_id))
+        preview.resource_id = str(resource_id)
+        preview.account_id = str(account.id)
+        preview.request = order
+        preview.checked_order = check.get("checkOrderData", {})
+        preview.messages = check.get("acceptabilityMessages", [])
+        preview.raw = {"process": process, "check": check}
+        preview._account = account
+        return preview
+
+    @retry_on_logout()
+    @need_login
+    def execute_market_order(self, preview):
+        if not isinstance(preview, MarketOrderPreview):
+            raise TypeError("preview must be a MarketOrderPreview")
+        account = getattr(preview, "_account", None)
+        if account is None or empty(preview.resource_id):
+            raise ValueError("the preview is not attached to an authenticated account")
+        response = self._trading_api_request(
+            account,
+            "POST",
+            "/_user_/_{user_hash}_/trading/ordersimple/confirm",
+            payload={"resourceId": preview.resource_id},
+        )
+        order = self._market_order_from_api(response)
+        if not order.id:
+            order.id = str(response.get("orderId") or "")
+        return order
+
+    @retry_on_logout()
+    @need_login
+    def cancel_market_order(self, account, order_id):
+        account_key = self._trading_account_key(account)
+        response = self._trading_api_request(
+            account,
+            "POST",
+            "/_user_/_{user_hash}_/trading/orderdetail/cancel",
+            payload={"accountKey": account_key, "reference": str(order_id)},
+        )
+        if isinstance(response, dict) and (response.get("order") or response.get("reference")):
+            return self._market_order_from_api(response.get("order", response))
+        order = MarketOrder(str(order_id))
+        order.state = "cancelled"
+        order._raw = response
+        return order
 
     @need_login
     def get_profile(self):

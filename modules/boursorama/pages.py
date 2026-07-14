@@ -74,7 +74,6 @@ from woob.tools.capabilities.bank.transactions import FrenchTransaction
 from woob.tools.date import parse_french_date
 from woob.tools.json import json
 
-
 # Country codes for creating beneficiaries, per alpha-2 code at start of IBAN.
 # Actually probably just are Alpha-3 codes, but could be exceptions.
 # TODO: Either add a better option or add to the mapping as necessary.
@@ -1082,7 +1081,7 @@ MARKET_ORDER_PAYMENTS = {
 }
 
 
-class MarketPage(LoggedPage, HTMLPage):
+class MarketPage(LoggedPage, HasConfigurationPage):
     @method
     class fill_account(ItemElement):
         def condition(self):

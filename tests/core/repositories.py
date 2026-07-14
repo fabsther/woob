@@ -26,7 +26,6 @@ import pytest
 
 from woob.core.repositories import Repositories, Repository
 
-
 LOCAL_REPOSITORY = """
 [DEFAULT]
 name = local
@@ -97,6 +96,14 @@ def test_local_repository_build(caplog: pytest.LogCaptureFixture, tmp_path: path
     index = (repo_path / "modules.list").read_text()
     assert "[mod1]" in index
     assert "capabilities = SampleCap" in index
+
+
+def test_local_repository_decodes_file_uri(tmp_path: pathlib.Path) -> None:
+    """Decode standard file URIs, including Windows drive paths and escaped spaces."""
+    repo_path = tmp_path / "local repo"
+    repo = Repository(repo_path.as_uri())
+
+    assert pathlib.Path(repo.localurl2path()) == repo_path
 
 
 def test_local_repository_built(tmp_path: pathlib.Path) -> None:

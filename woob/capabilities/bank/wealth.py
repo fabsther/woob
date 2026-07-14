@@ -22,7 +22,6 @@ from woob.capabilities.date import DateField
 
 from .base import Account, CapBank
 
-
 __all__ = [
     "PerVersion",
     "PerProviderType",
@@ -34,6 +33,9 @@ __all__ = [
     "MarketOrderPayment",
     "MarketOrder",
     "CapBankWealth",
+    "MarketOrderRequest",
+    "MarketOrderPreview",
+    "CapBankTrading",
 ]
 
 
@@ -220,6 +222,48 @@ class MarketOrder(BaseObject):
     stock_market = StringField("Stock market on which the order was executed")
 
 
+class MarketOrderRequest(BaseObject):
+    """
+    Instructions used to prepare a stock-market order.
+
+    ``order_type`` intentionally contains the broker code returned by the
+    preparation endpoint (for example ``LIM``). Brokers expose more order
+    variants than :class:`MarketOrderType`, so coercing it to that enum would
+    lose information before the order is checked.
+    """
+
+    stock_symbol = StringField("Broker symbol of the instrument")
+    direction = EnumField("Buy or sell", MarketOrderDirection)
+    quantity = DecimalField("Number of securities")
+    order_type = StringField("Broker order type code")
+    payment_method = EnumField(
+        "Cash or deferred settlement",
+        MarketOrderPayment,
+        default=MarketOrderPayment.CASH,
+    )
+    validity_date = DateField("Last validity date of the order", mandatory=False)
+    ordervalue = DecimalField("Limit price", mandatory=False)
+    stop_value = DecimalField("Stop price", mandatory=False)
+    trailing_percent = DecimalField("Trailing stop percentage", mandatory=False)
+
+
+class MarketOrderPreview(BaseObject):
+    """
+    Broker-checked order that has not been sent to the market yet.
+
+    The ``resource_id`` is the opaque server-side reference required for the
+    separate confirmation call. Applications must display the checked order
+    and obtain explicit user approval before calling ``execute_market_order``.
+    """
+
+    resource_id = StringField("Opaque preparation reference")
+    account_id = StringField("Account identifier")
+    request = Field("Original order request", MarketOrderRequest)
+    checked_order = Field("Broker-normalized order", dict)
+    messages = Field("Broker warnings and acceptability messages", list)
+    raw = Field("Raw preparation and check responses", dict)
+
+
 class CapBankWealth(CapBank):
     """
     Capability of bank websites to see investments and pockets.
@@ -256,4 +300,32 @@ class CapBankWealth(CapBank):
         :rtype: iter[:class:`MarketOrder`]
         :raises: :class:`AccountNotFound`
         """
+        raise NotImplementedError()
+
+
+class CapBankTrading(CapBankWealth):
+    """Capability for checked, explicitly confirmed stock-market orders."""
+
+    def get_trading_summary(self, account):
+        """Return the current positions, pending settlements and cash summary."""
+        raise NotImplementedError()
+
+    def iter_trading_market_orders(self, account, **kwargs):
+        """Iterate orders exposed by the broker's current trading interface."""
+        raise NotImplementedError()
+
+    def get_market_order(self, account, order_id):
+        """Return the current detailed state of one market order."""
+        raise NotImplementedError()
+
+    def prepare_market_order(self, account, order):
+        """Check an order with the broker without sending it to the market."""
+        raise NotImplementedError()
+
+    def execute_market_order(self, preview):
+        """Send a previously checked order after explicit application approval."""
+        raise NotImplementedError()
+
+    def cancel_market_order(self, account, order_id):
+        """Cancel a cancellable order and return the broker response."""
         raise NotImplementedError()

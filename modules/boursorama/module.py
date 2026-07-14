@@ -21,7 +21,7 @@
 
 import re
 
-from woob.capabilities.bank import Account, CapBankTransferAddRecipient, CapBankWealth, CapCurrencyRate
+from woob.capabilities.bank import Account, CapBankTrading, CapBankTransferAddRecipient, CapCurrencyRate
 from woob.capabilities.bank.pfm import CapBankMatching
 from woob.capabilities.base import empty, find_object
 from woob.capabilities.bill import CapDocument, Document, DocumentNotFound, DocumentTypes, Subscription
@@ -32,13 +32,12 @@ from woob.tools.value import Value, ValueBackendPassword, ValueTransient
 
 from .browser import BoursoramaBrowser
 
-
 __all__ = ["BoursoramaModule"]
 
 
 class BoursoramaModule(
     Module,
-    CapBankWealth,
+    CapBankTrading,
     CapBankTransferAddRecipient,
     CapProfile,
     CapContact,
@@ -86,6 +85,34 @@ class BoursoramaModule(
 
     def iter_market_orders(self, account):
         return self.browser.iter_market_orders(account)
+
+    def get_trading_summary(self, account):
+        if not isinstance(account, Account):
+            account = self.get_account(account)
+        return self.browser.get_trading_summary(account)
+
+    def iter_trading_market_orders(self, account, **kwargs):
+        if not isinstance(account, Account):
+            account = self.get_account(account)
+        return self.browser.iter_trading_market_orders(account, **kwargs)
+
+    def get_market_order(self, account, order_id):
+        if not isinstance(account, Account):
+            account = self.get_account(account)
+        return self.browser.get_trading_market_order(account, order_id)
+
+    def prepare_market_order(self, account, order):
+        if not isinstance(account, Account):
+            account = self.get_account(account)
+        return self.browser.prepare_market_order(account, order)
+
+    def execute_market_order(self, preview):
+        return self.browser.execute_market_order(preview)
+
+    def cancel_market_order(self, account, order_id):
+        if not isinstance(account, Account):
+            account = self.get_account(account)
+        return self.browser.cancel_market_order(account, order_id)
 
     def get_profile(self):
         return self.browser.get_profile()

@@ -194,6 +194,18 @@ testpaths = [
     "woob/tools/value.py",
 ]
 
+[tool.setuptools.data-files]
+"share/woob/modules/boursorama" = [
+    "modules/boursorama/__init__.py",
+    "modules/boursorama/browser.py",
+    "modules/boursorama/document_pages.py",
+    "modules/boursorama/favicon.png",
+    "modules/boursorama/module.py",
+    "modules/boursorama/pages.py",
+    "modules/boursorama/requirements.txt",
+    "modules/boursorama/transfer_pages.py",
+]
+
 [tool.setuptools.packages.find]
 include = ["woob", "woob.*", "weboob"]
 
