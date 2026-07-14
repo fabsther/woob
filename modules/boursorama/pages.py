@@ -344,7 +344,12 @@ class PasswordPage(LoginPage, AuthenticationFormPage):
         )(self.doc)
 
     def is_html_loaded(self):
-        return HasElement("//title")(self.doc)
+        # BoursoBank first serves a tiny anti-bot page which sets __brs_mit
+        # through JavaScript and reloads the document.  That interstitial now
+        # has a <title>, so checking for one mistakes it for the real login
+        # page and enter_password() then fails with FormNotFound.
+        cookie_name, cookie_value = self.get_document_cookie()
+        return not (cookie_name and cookie_value)
 
     def get_document_cookie(self):
         # Cookie looks like "__brs_mit=842368080c4d0d4b4ed804491e8f7120"
