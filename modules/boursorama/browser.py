@@ -1090,16 +1090,31 @@ class BoursoramaBrowser(RetryLoginBrowser, TwoFactorBrowser):
             "Referer": f"{self.TRADING_BOARD_URL}/",
         }
         params = dict(params or {})
-        if method.upper() == "GET":
-            params.setdefault("_host", "tradingboard.boursobank.com")
+        # la passerelle api.boursobank.com route par _host : REQUIS aussi
+        # pour les POST (cancel/execute) - sans lui elle repond 503
+        params.setdefault("_host", "tradingboard.boursobank.com")
 
-        response = self.open(
-            url,
-            method=method,
-            params=params or None,
-            json=payload,
-            headers=headers,
-        )
+        try:
+            response = self.open(
+                url,
+                method=method,
+                params=params or None,
+                json=payload,
+                headers=headers,
+            )
+        except Exception as error:
+            body = ""
+            resp = getattr(error, "response", None)
+            if resp is not None:
+                try:
+                    body = resp.text[:600]
+                except Exception:
+                    body = "<illisible>"
+            self.logger.error(
+                "[TradingAPI] %s %s params=%s payload=%s -> %s | corps: %s",
+                method, url, params, payload, error, body,
+            )
+            raise
         return response.json()
 
     @retry_on_logout()
